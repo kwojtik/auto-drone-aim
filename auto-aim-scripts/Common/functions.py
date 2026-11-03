@@ -49,6 +49,8 @@ def parse_args():
                         action='store_true')
     parser.add_argument('--nocontrols', help='Disable sending RC commands to the flight controller (for testing purposes).',
                         action='store_true')
+    parser.add_argument('--noosd', help='Do not show the detection status ("Obj detected" / "Obj not detected") on the Betaflight OSD.',
+                        action='store_true')
     parser.add_argument('--loglevel', help='Logging level: DEBUG, INFO, WARNING or ERROR (logs go to stderr / the systemd journal).',
                         default='INFO')
 

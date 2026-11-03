@@ -41,6 +41,13 @@ BOX_MSP_OVERRIDE = 50
 STATUS_POLL_FRAMES = 5
 # Consecutive MSP_RC readings without our throttle while the mode is on before it is logged
 ECHO_MISS_LOG_FRAMES = 25
+# Detection status is shown on the OSD through the craft name (OSD element "Craft name"),
+# max 16 characters. Betaflight keeps it in RAM only - it is not saved without an EEPROM write.
+OSD_TEXT_DETECTED = "Obj detected"
+OSD_TEXT_NOT_DETECTED = "Obj not detected"
+# The OSD text is sent when the state changes, and re-sent every this many frames (1 s at
+# 50 Hz) in case a frame was lost
+OSD_REFRESH_FRAMES = 50
 
 
 def clamp(value, low, high):
@@ -52,7 +59,7 @@ class Control:
                  send_rate_hz=50, target_timeout=0.3, max_target_timeout=1.0,
                  max_offset=200, max_throttle_offset=25, throttle_trim=50,
                  throttle_i_gain=50, max_throttle_integral=150,
-                 target_area=0.1, deadband=0.05):
+                 target_area=0.1, deadband=0.05, osd=True):
         # Gains are stick deflection (us) for a full normalised error (1.0)
         self.yaw_gain = 200
         self.pitch_gain = 150
@@ -92,6 +99,9 @@ class Control:
         self._thread = None
         self._streaming = threading.Event()     # set once MSP_SET_RAW_RC is streamed steadily
         self._rc_valid = None                   # last MSP_RC validity, to log only changes
+        self.osd = osd                          # show the detection status on the OSD
+        self._osd_detected = None               # last detection state sent to the OSD
+        self._original_craft_name = None        # restored on disconnect
 
         try:
             self.serial_port = serial.Serial(companion_computer, baud_rate, timeout=0.002)
@@ -115,6 +125,14 @@ class Control:
             self._override_box_index = None
         else:
             log.info(f"MSP OVERRIDE is mode bit {self._override_box_index}")
+
+        if self.osd:
+            self._original_craft_name = self.get_craft_name()
+            if self._original_craft_name is None:
+                log.warning("No reply to MSP_NAME - the OSD detection status may not be shown")
+            else:
+                log.info(f"OSD detection status enabled (craft name '{self._original_craft_name}' "
+                         f"is restored on disconnect)")
 
         # Frames are streamed all the time, so when MSP OVERRIDE is switched on
         # the FC already has fresh values instead of stale or default ones.
@@ -153,6 +171,10 @@ class Control:
         if self._thread:
             self._thread.join()
         if self.serial_port and self.serial_port.is_open:
+            # Sent only after the send loop has stopped, so it cannot interleave with its frames
+            if self.osd and self._original_craft_name is not None:
+                self.send_raw(msp.MSP_SET_NAME, self._original_craft_name.encode('ascii', errors='ignore'))
+                self.serial_port.flush()
             self.serial_port.close()
 
     def run(self, error_x, error_y, area):
@@ -283,6 +305,11 @@ class Control:
                     log.info(f"MSP_SET_RAW_RC streaming at {1.0 / self.send_period:.0f} Hz "
                              f"- safe to enable MSP OVERRIDE")
 
+            # Sent from this thread only, right after the RC frame, so it never interleaves
+            # with it or delays it
+            if self.osd:
+                self._update_osd(time.monotonic(), loop_count)
+
             # Refresh mirrored channels, bounded by the time left until the next frame
             next_send += self.send_period
             invalid_rc_frames = self._poll_rc(max(0.0, next_send - time.monotonic()), invalid_rc_frames)
@@ -296,6 +323,16 @@ class Control:
             elif delay < -self.send_period:
                 # Fell behind by more than a frame - resync instead of bursting
                 next_send = time.monotonic()
+
+    def _update_osd(self, now, loop_count):
+        """Shows the detection status on the OSD. Uses the same target timeout as the
+        controls, so the text does not flicker between detections."""
+        with self._lock:
+            detected = now - self._last_target_time < self._current_target_timeout()
+        if detected != self._osd_detected or loop_count % OSD_REFRESH_FRAMES == 0:
+            text = OSD_TEXT_DETECTED if detected else OSD_TEXT_NOT_DETECTED
+            self.send_raw(msp.MSP_SET_NAME, text.encode('ascii'))
+            self._osd_detected = detected
 
     def _poll_rc(self, timeout, invalid_rc_frames):
         """Reads MSP_RC and updates the mirrored channels. Invalid readings (e.g. RX failsafe)
@@ -331,7 +368,9 @@ class Control:
         return checksum
 
     def send_control_signal(self, msp_command_id, data):
-        payload = struct.pack(f'<{len(data)}H', *data)
+        self.send_raw(msp_command_id, struct.pack(f'<{len(data)}H', *data))
+
+    def send_raw(self, msp_command_id, payload):
         checksum = self.get_checksum(msp_command_id, payload)
         msp_package = MSP_REQUEST_HEADER + bytes([len(payload), msp_command_id]) + payload + bytes([checksum])
         if self.serial_port and self.serial_port.is_open:
@@ -406,6 +445,13 @@ class Control:
             extra = payload[16:16 + payload[15]]
             flags |= int.from_bytes(extra, 'little') << 32
         return bool(flags >> box_index & 1)
+
+    def get_craft_name(self, timeout=0.5):
+        self.send_control_signal(msp.MSP_NAME, [])
+        payload = self.read_response(msp.MSP_NAME, timeout)
+        if payload is None:
+            return None
+        return payload.decode('ascii', errors='ignore')
 
     def get_FC_variant(self):
         self.send_control_signal(msp.MSP_BOARD_INFO, [])
