@@ -51,6 +51,11 @@ def parse_args():
                         action='store_true')
     parser.add_argument('--noosd', help='Do not show the detection status ("Obj detected" / "Obj not detected") on the Betaflight OSD.',
                         action='store_true')
+    parser.add_argument('--researchlog', help='Append research records (run header, every frame, every MSP frame, summary) '
+                        'to research_logs/<model name>.jsonl.',
+                        action='store_true')
+    parser.add_argument('--label', help='Test label stored in the research log run header (example: "hover-test-1").',
+                        default='')
     parser.add_argument('--loglevel', help='Logging level: DEBUG, INFO, WARNING or ERROR (logs go to stderr / the systemd journal).',
                         default='INFO')
 

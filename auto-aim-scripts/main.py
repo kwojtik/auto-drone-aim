@@ -1,6 +1,7 @@
 import logging
 import math
 import os
+import signal
 import sys
 import time
 from collections import deque
@@ -12,6 +13,7 @@ from ultralytics import YOLO
 
 from Camera.Camera import Camera
 from Common.functions import parse_args, setup_logging
+from Common.research_log import ResearchLog, RunStats
 from Control.Control import Control
 
 
@@ -43,12 +45,18 @@ def draw_detection(frame, xmin, ymin, xmax, ymax, classname, classidx, conf):
 
 def process_detections(frame, detections, labels, min_thresh):
     """Draw all detections above the threshold and return the largest one
-    (the closest object) as (xmin, ymin, xmax, ymax, area), or None."""
+    (the closest object) as (xmin, ymin, xmax, ymax, area), or None, together with
+    the number of detections above the threshold and the best confidence of all of them."""
     target = None
+    count = 0
+    best_conf = None
     for detection in detections:
         conf = detection.conf.item()
+        if best_conf is None or conf > best_conf:
+            best_conf = conf
         if conf < min_thresh:
             continue
+        count += 1
 
         # Ultralytics returns tensors - move to CPU and convert to ints
         xmin, ymin, xmax, ymax = detection.xyxy.cpu().numpy().squeeze().astype(int)
@@ -58,7 +66,7 @@ def process_detections(frame, detections, labels, min_thresh):
         box_area = (xmax - xmin) * (ymax - ymin)
         if target is None or box_area > target[4]:
             target = (xmin, ymin, xmax, ymax, box_area)
-    return target
+    return target, count, best_conf
 
 
 def release_resources(camera, drone_control, record, headless):
@@ -103,83 +111,123 @@ def main():
             sys.exit(1)
         log.info('RC stream active - MSP OVERRIDE can now be enabled.')
 
+    research_log = None
+    run_stats = RunStats()
+    if args.researchlog:
+        research_log = ResearchLog(args.model)
+        # Written once streaming, so the throttle state at the start is known
+        research_log.write('run', label=args.label, start_time=research_log.start_time,
+                           model=args.model, source=args.source, thresh=args.thresh,
+                           resolution=f'{camera.resW}x{camera.resH}',
+                           control=drone_control.research_config() if drone_control is not None else None)
+        if drone_control is not None:
+            drone_control.research_log = research_log
+
+    # systemd stops the service with SIGTERM - turn it into SystemExit so the cleanup below
+    # (research log summary, FC disconnect) still runs
+    signal.signal(signal.SIGTERM, lambda signum, frame: sys.exit(0))
+
     avg_frame_rate = 0
     frame_rate_buffer = deque(maxlen=FPS_AVG_LEN)
     last_status_time = time.monotonic()
     frames_with_target = 0
     frame_count = 0
+    frame_index = 0
 
-    while True:
-        t_start = time.perf_counter()
+    try:
+        while True:
+            t_start = time.perf_counter()
 
-        try:
-            frame = camera.get_frame()
-        except Exception as e:
-            log.exception(f'Error getting frame from source: {e}')
-            break
-
-        if camera.resize:
-            frame = cv2.resize(frame, (camera.resW, camera.resH))
-
-        results = model(frame, verbose=False)
-        # results = model.track(frame, persist=True, tracker='bytetrack.yaml')
-
-        cv2.circle(frame, cam_centre, 3, RED, -1)
-
-        # Only one target drives the controls - the largest box (closest object)
-        target = process_detections(frame, results[0].boxes, labels, args.thresh)
-
-        if target is not None:
-            xmin, ymin, xmax, ymax, box_area = target
-            cx = (xmin + xmax) // 2
-            cy = (ymin + ymax) // 2
-            cv2.circle(frame, (cx, cy), 3, RED, -1)
-
-            # Normalised errors: x is positive when the target is right of centre,
-            # y is positive when it is above centre (image y grows downwards)
-            error_x = (cx - cam_centre_x) / cam_centre_x
-            error_y = (cam_centre_y - cy) / cam_centre_y
-            area = box_area / (camera.resW * camera.resH)  # Simple distance estimate (smaller box = further away)
-            if drone_control is not None:
-                drone_control.run(error_x, error_y, area)
-
-            distance_from_centre = math.dist((cx, cy), cam_centre)
-            cv2.putText(frame, f'Distance from centre:{distance_from_centre:.0f}', (10, 20), FONT, .7, YELLOW, 2)
-
-        if not args.headless:
-            cv2.imshow('YOLO detection results', frame)
-        if args.record:
-            camera.recorder.write(frame)
-        t_stop = time.perf_counter()
-
-        if not args.headless:
-            key = cv2.waitKey(5)
-            if key in (ord('q'), ord('Q')):    # Quit
+            try:
+                frame = camera.get_frame()
+            except Exception as e:
+                log.exception(f'Error getting frame from source: {e}')
                 break
-            elif key in (ord('s'), ord('S')):  # Pause until any key is pressed
-                cv2.waitKey()
-            elif key in (ord('p'), ord('P')):  # Save a picture of this frame
-                cv2.imwrite(f'../../images/frame_{int(time.time())}.png', frame)
+            t_received = time.monotonic()
+            # Sensor timestamp for the Pi camera, otherwise the time the frame was received
+            t_capture = camera.capture_time
 
-        frame_rate_buffer.append(1 / (t_stop - t_start))
-        avg_frame_rate = np.mean(frame_rate_buffer)
+            if camera.resize:
+                frame = cv2.resize(frame, (camera.resW, camera.resH))
 
-        # Periodic status line, so `systemctl status` shows the service is alive and tracking
-        frame_count += 1
-        if target is not None:
-            frames_with_target += 1
-        now = time.monotonic()
-        if now - last_status_time >= STATUS_PERIOD:
-            status = f'FPS {avg_frame_rate:.1f}, target in {frames_with_target}/{frame_count} frames'
-            if drone_control is not None:
-                status += f', {drone_control.status()}'
-            log.info(status)
-            last_status_time = now
-            frames_with_target = 0
-            frame_count = 0
+            t_inference_start = time.monotonic()
+            results = model(frame, verbose=False)
+            t_inference_end = time.monotonic()
+            # results = model.track(frame, persist=True, tracker='bytetrack.yaml')
 
-    log.info(f'Average pipeline FPS: {avg_frame_rate:.2f}')
-    release_resources(camera, drone_control, args.record, args.headless)
+            cv2.circle(frame, cam_centre, 3, RED, -1)
+
+            # Only one target drives the controls - the largest box (closest object)
+            target, detection_count, best_conf = process_detections(frame, results[0].boxes, labels, args.thresh)
+
+            record = {'i': frame_index, 'n_det': detection_count,
+                      'best_conf': None if best_conf is None else round(best_conf, 4)}
+            if target is not None:
+                xmin, ymin, xmax, ymax, box_area = target
+                cx = (xmin + xmax) // 2
+                cy = (ymin + ymax) // 2
+                cv2.circle(frame, (cx, cy), 3, RED, -1)
+
+                # Normalised errors: x is positive when the target is right of centre,
+                # y is positive when it is above centre (image y grows downwards)
+                error_x = (cx - cam_centre_x) / cam_centre_x
+                error_y = (cam_centre_y - cy) / cam_centre_y
+                area = box_area / (camera.resW * camera.resH)  # Simple distance estimate (smaller box = further away)
+                if drone_control is not None:
+                    yaw, pitch, throttle = drone_control.run(error_x, error_y, area, frame_index, t_capture)
+                    record.update(yaw=yaw, pitch=pitch, throttle=throttle)
+                record.update(bbox=[int(cx), int(cy), int(xmax - xmin), int(ymax - ymin)],
+                              e_x=round(error_x, 4), e_y=round(error_y, 4), area=round(area, 5))
+
+                distance_from_centre = math.dist((cx, cy), cam_centre)
+                cv2.putText(frame, f'Distance from centre:{distance_from_centre:.0f}', (10, 20), FONT, .7, YELLOW, 2)
+
+            if research_log is not None:
+                research_log.write('frame', t_capture=research_log.rel(t_capture),
+                                   t_received=research_log.rel(t_received),
+                                   t_inf_start=research_log.rel(t_inference_start),
+                                   t_inf_end=research_log.rel(t_inference_end), **record)
+
+            if not args.headless:
+                cv2.imshow('YOLO detection results', frame)
+            if args.record:
+                camera.recorder.write(frame)
+            t_stop = time.perf_counter()
+
+            if not args.headless:
+                key = cv2.waitKey(5)
+                if key in (ord('q'), ord('Q')):    # Quit
+                    break
+                elif key in (ord('s'), ord('S')):  # Pause until any key is pressed
+                    cv2.waitKey()
+                elif key in (ord('p'), ord('P')):  # Save a picture of this frame
+                    cv2.imwrite(f'../../images/frame_{int(time.time())}.png', frame)
+
+            frame_rate_buffer.append(1 / (t_stop - t_start))
+            avg_frame_rate = np.mean(frame_rate_buffer)
+            run_stats.add(t_stop - t_start, t_inference_end - t_inference_start, target is not None)
+            frame_index += 1
+
+            # Periodic status line, so `systemctl status` shows the service is alive and tracking
+            frame_count += 1
+            if target is not None:
+                frames_with_target += 1
+            now = time.monotonic()
+            if now - last_status_time >= STATUS_PERIOD:
+                status = f'FPS {avg_frame_rate:.1f}, target in {frames_with_target}/{frame_count} frames'
+                if drone_control is not None:
+                    status += f', {drone_control.status()}'
+                log.info(status)
+                last_status_time = now
+                frames_with_target = 0
+                frame_count = 0
+    finally:
+        log.info(f'Average pipeline FPS: {avg_frame_rate:.2f}')
+        release_resources(camera, drone_control, args.record, args.headless)
+        if research_log is not None:
+            # After the disconnect, so the last MSP records come before the summary
+            research_log.write('end', t_end=research_log.rel(time.monotonic()), **run_stats.summary())
+            research_log.close()
 
 
 if __name__ == '__main__':

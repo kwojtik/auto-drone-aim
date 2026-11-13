@@ -91,6 +91,8 @@ class Control:
         self._echo_misses = 0
         self._fc_variant = None
         self._last_target_time = 0.0
+        self._last_target_frame = None          # frame index / capture time of the last detection,
+        self._last_target_capture = None        # only for the research log
         self._detection_interval = None         # smoothed time between detections
         self._last_rc = None
         self._base_throttle = None              # pilot's throttle from the RX (before override)
@@ -102,6 +104,7 @@ class Control:
         self.osd = osd                          # show the detection status on the OSD
         self._osd_detected = None               # last detection state sent to the OSD
         self._original_craft_name = None        # restored on disconnect
+        self.research_log = None                # set once streaming, logs every MSP_SET_RAW_RC frame
 
         try:
             self.serial_port = serial.Serial(companion_computer, baud_rate, timeout=0.002)
@@ -164,6 +167,32 @@ class Control:
                     f"base throttle {self._base_throttle}, "
                     f"throttle integral {self._throttle_integral:.0f}")
 
+    def research_config(self):
+        """Control constants and the throttle state, for the research log run header."""
+        with self._lock:
+            return {
+                'yaw_gain': self.yaw_gain,
+                'pitch_gain': self.pitch_gain,
+                'throttle_gain': self.throttle_gain,
+                'throttle_i_gain': self.throttle_i_gain,
+                'deadband': self.deadband,
+                'target_area': self.target_area,
+                'max_offset': self.max_offset,
+                'max_throttle_offset': self.max_throttle_offset,
+                'max_throttle_integral': self.max_throttle_integral,
+                'throttle_trim': self.throttle_trim,
+                'target_timeout': self.target_timeout,
+                'max_target_timeout': self.max_target_timeout,
+                'send_rate_hz': round(1.0 / self.send_period),
+                'fc_variant': self._fc_variant,
+                'override_from': 'MSP_STATUS' if self._override_box_index is not None else 'MSP_RC echo',
+                'osd': self.osd,
+                'start_base_throttle': self._base_throttle,
+                'start_throttle_integral': self._throttle_integral,
+                'start_override': self._overridden,
+                'start_rc': list(self._last_rc) if self._last_rc else None,
+            }
+
     def disconnect(self):
         log.info("Disconnecting from FC")
         self._running = False
@@ -177,10 +206,12 @@ class Control:
                 self.serial_port.flush()
             self.serial_port.close()
 
-    def run(self, error_x, error_y, area):
+    def run(self, error_x, error_y, area, frame_index=None, capture_time=None):
         """error_x: target offset from the image centre, -1 (left edge) .. 1 (right edge)
         error_y: target offset from the image centre, -1 (bottom edge) .. 1 (top edge)
-        area: target box area / frame area"""
+        area: target box area / frame area
+        frame_index, capture_time: only recorded for the research log
+        Returns the computed offsets (yaw, pitch, throttle)."""
         # Target right -> yaw right, target above -> climb, target too small -> fly forward.
         # Roll stays centred - the horizontal error is corrected with yaw only.
         area_error = clamp((self.target_area - area) / self.target_area, -1.0, 1.0)
@@ -203,9 +234,11 @@ class Control:
                     self._throttle_integral = clamp(
                         self._throttle_integral + vertical_error * self.throttle_i_gain * interval,
                         -self.max_throttle_integral, self.max_throttle_integral)
-            log.info(f"Offsest p/y/t: {pitch}/{yaw}/{throttle}");
             self._offsets = (pitch, yaw, throttle)
             self._last_target_time = now
+            self._last_target_frame = frame_index
+            self._last_target_capture = capture_time
+        return yaw, pitch, throttle
 
     def _apply_deadband(self, error):
         # Continuous at the deadband edge, so the command does not jump when leaving it
@@ -228,12 +261,22 @@ class Control:
                 and all(RC_VALID_MIN <= value <= RC_VALID_MAX for value in rc[:CHANNEL_COUNT]))
 
     def _build_frame(self, now):
+        """Returns the channel values and the state they were built from (for the research log)."""
         with self._lock:
-            if now - self._last_target_time < self._current_target_timeout():
+            detection_used = now - self._last_target_time < self._current_target_timeout()
+            if detection_used:
                 pitch, yaw, throttle = self._offsets
             else:
                 pitch = yaw = throttle = 0
             throttle += int(self._throttle_integral)
+            state = {
+                'det_used': detection_used,
+                'det_frame': self._last_target_frame,
+                'det_capture': self._last_target_capture,
+                'integral': round(self._throttle_integral, 2),
+                'base_throttle': self._base_throttle,
+                'override': self._overridden,
+            }
 
         # Throttle and AUX are mirrored from the FC, never hardcoded.
         # Throttle is the pilot's value minus a trim, because the stick position at the
@@ -245,7 +288,7 @@ class Control:
         data[THROTTLE] = self._base_throttle - self.throttle_trim + throttle
         data = [clamp(int(value), RC_MIN, RC_MAX) for value in data]
         self._sent_throttles.append(data[THROTTLE])
-        return data
+        return data, state
 
     def _update_base_throttle(self, rc_throttle):
         # While override is active, MSP_RC returns the throttle we sent. Taking that as the
@@ -298,7 +341,10 @@ class Control:
         while self._running:
             # Send first, on a fixed schedule, so the rate does not depend on MSP_RC replies
             if self._last_rc is not None:
-                self.send_control_signal(msp.MSP_SET_RAW_RC, self._build_frame(time.monotonic()))
+                now = time.monotonic()
+                data, state = self._build_frame(now)
+                self.send_control_signal(msp.MSP_SET_RAW_RC, data)
+                self._log_msp_frame(now, data, state)
                 sent_frames += 1
                 if sent_frames >= STREAM_READY_FRAMES and not self._streaming.is_set():
                     self._streaming.set()
@@ -323,6 +369,15 @@ class Control:
             elif delay < -self.send_period:
                 # Fell behind by more than a frame - resync instead of bursting
                 next_send = time.monotonic()
+
+    def _log_msp_frame(self, now, data, state):
+        research_log = self.research_log
+        if research_log is None:
+            return
+        capture = state.pop('det_capture')
+        # Age = send time - capture time of the frame the detection came from
+        state['det_age'] = None if capture is None else round(now - capture, 4)
+        research_log.write('msp', t_send=research_log.rel(now), ch=data, **state)
 
     def _update_osd(self, now, loop_count):
         """Shows the detection status on the OSD. Uses the same target timeout as the

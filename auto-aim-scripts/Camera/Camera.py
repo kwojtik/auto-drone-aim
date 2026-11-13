@@ -1,5 +1,6 @@
 import os
 import sys
+import time
 import cv2
 import glob
 import logging
@@ -12,6 +13,7 @@ class Camera:
     def __init__(self, source_path, resolution=False, record=False):
         self.cam_idx = 0
         self.resize = False
+        self.capture_time = None    # time.monotonic() of the last frame, set by get_cap()
 
         if 'usb' in source_path:
             self.source_type = 'usb'
@@ -60,8 +62,20 @@ class Camera:
 
     def get_cap(self):
         if self.source_type == 'picamera':
-            return self.cap.capture_array()
-        return self.cap.read()
+            request = self.cap.capture_request()
+            try:
+                frame = request.make_array('main')
+                # Start of the frame on the sensor, in ns of CLOCK_MONOTONIC - the same clock
+                # as time.monotonic() on Linux
+                sensor_timestamp = request.get_metadata().get('SensorTimestamp')
+            finally:
+                request.release()
+            self.capture_time = sensor_timestamp / 1e9 if sensor_timestamp is not None else time.monotonic()
+            return frame
+        frame = self.cap.read()
+        # OpenCV gives no reliable sensor timestamp - the time the frame was received is used
+        self.capture_time = time.monotonic()
+        return frame
     
     def get_frame(self):
         if self.source_type == 'usb' or self.source_type == 'webcam': # If source is a USB camera, grab frame from camera
