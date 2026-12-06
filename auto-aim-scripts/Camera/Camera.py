@@ -9,13 +9,23 @@ import numpy as np
 log = logging.getLogger(__name__)
 
 
+class EndOfVideo(Exception):
+    """The video file has no more frames - the normal end of a run on a video."""
+
+
 class Camera:
     def __init__(self, source_path, resolution=False, record=False):
         self.cam_idx = 0
         self.resize = False
         self.capture_time = None    # time.monotonic() of the last frame, set by get_cap()
+        self.video_time = None      # position of the last frame in the video file (s)
+        self.video_fps = None
+        self.video_frames = None
 
-        if 'usb' in source_path:
+        # Checked first, so a file name containing e.g. "usb" is not taken for a camera
+        if os.path.isfile(source_path):
+            self.source_type = 'video'
+        elif 'usb' in source_path:
             self.source_type = 'usb'
             self.cam_idx = int(source_path[3:])
         elif 'picamera' in source_path:
@@ -45,7 +55,19 @@ class Camera:
             record_fps = 30
             self.recorder = cv2.VideoWriter(record_name, cv2.VideoWriter_fourcc(*'MJPG'), record_fps, (self.resW, self.resH))
 
-        if self.source_type == 'usb' or self.source_type == 'webcam':
+        if self.source_type == 'video':
+            # Read frame by frame, never skipped - every model processes exactly the same frames
+            self.cap = cv2.VideoCapture(source_path)
+            if not self.cap.isOpened():
+                log.error(f'Unable to open video file {source_path}.')
+                sys.exit(0)
+            self.video_fps = self.cap.get(cv2.CAP_PROP_FPS)
+            self.video_frames = int(self.cap.get(cv2.CAP_PROP_FRAME_COUNT))
+            if not resolution:
+                self.resW = int(self.cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+                self.resH = int(self.cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+
+        elif self.source_type == 'usb' or self.source_type == 'webcam':
                 self.cap = cv2.VideoCapture(self.cam_idx)
 
                 # Set camera or video resolution if specified by user
@@ -78,7 +100,14 @@ class Camera:
         return frame
     
     def get_frame(self):
-        if self.source_type == 'usb' or self.source_type == 'webcam': # If source is a USB camera, grab frame from camera
+        if self.source_type == 'video':
+            ret, frame = self.get_cap()
+            if (frame is None) or (not ret):
+                raise EndOfVideo()
+            # Timestamp of the frame just read, within the video
+            self.video_time = self.cap.get(cv2.CAP_PROP_POS_MSEC) / 1000.0
+
+        elif self.source_type == 'usb' or self.source_type == 'webcam': # If source is a USB camera, grab frame from camera
             ret, frame = self.get_cap()
             if (frame is None) or (not ret):
                 raise Exception('Unable to read frames from the camera. This indicates the camera is disconnected or not working. Exiting program.')

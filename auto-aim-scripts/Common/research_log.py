@@ -8,7 +8,7 @@ from datetime import datetime
 
 log = logging.getLogger(__name__)
 
-LOG_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'research_logs')
+LOG_DIR = '/home/drone/auto-drone-aim-main/logs'
 
 
 class RunStats:
@@ -47,7 +47,7 @@ class RunStats:
 
 
 class ResearchLog:
-    """Appends research records to research_logs/<model name>.jsonl, one JSON object per line.
+    """Appends research records to LOG_DIR/<model name>.jsonl, one JSON object per line.
     Every record has a "type" (run, frame, msp, end) and times "t..." in seconds since the
     start of the run (monotonic clock, shared by the main loop and the MSP thread).
     Records are written by a separate thread, so logging never delays the RC stream."""

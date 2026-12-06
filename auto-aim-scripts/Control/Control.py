@@ -59,7 +59,7 @@ class Control:
                  send_rate_hz=50, target_timeout=0.3, max_target_timeout=1.0,
                  max_offset=200, max_throttle_offset=25, throttle_trim=50,
                  throttle_i_gain=50, max_throttle_integral=150,
-                 target_area=0.1, deadband=0.05, osd=True):
+                 target_area=0.1, deadband=0.05, osd=True, connect=True):
         # Gains are stick deflection (us) for a full normalised error (1.0)
         self.yaw_gain = 200
         self.pitch_gain = 150
@@ -105,6 +105,10 @@ class Control:
         self._osd_detected = None               # last detection state sent to the OSD
         self._original_craft_name = None        # restored on disconnect
         self.research_log = None                # set once streaming, logs every MSP_SET_RAW_RC frame
+
+        # Without a connection only run() is used - the offsets are computed but not sent
+        if not connect:
+            return
 
         try:
             self.serial_port = serial.Serial(companion_computer, baud_rate, timeout=0.002)
@@ -184,6 +188,7 @@ class Control:
                 'target_timeout': self.target_timeout,
                 'max_target_timeout': self.max_target_timeout,
                 'send_rate_hz': round(1.0 / self.send_period),
+                'fc_connected': self.is_connected(),
                 'fc_variant': self._fc_variant,
                 'override_from': 'MSP_STATUS' if self._override_box_index is not None else 'MSP_RC echo',
                 'osd': self.osd,

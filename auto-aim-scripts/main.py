@@ -11,7 +11,7 @@ import numpy as np
 from ultralytics import YOLO
 # from yolox.tracker.byte_tracker import BYTETracker
 
-from Camera.Camera import Camera
+from Camera.Camera import Camera, EndOfVideo
 from Common.functions import parse_args, setup_logging
 from Common.research_log import ResearchLog, RunStats
 from Control.Control import Control
@@ -72,7 +72,7 @@ def process_detections(frame, detections, labels, min_thresh):
 def release_resources(camera, drone_control, record, headless):
     if drone_control is not None:
         drone_control.disconnect()
-    if camera.source_type in ('webcam', 'usb'):
+    if camera.source_type in ('webcam', 'usb', 'video'):
         camera.cap.release()
     elif camera.source_type == 'picamera':
         camera.cap.stop()
@@ -99,6 +99,13 @@ def main():
     cam_centre = (camera.resW // 2, camera.resH // 2)
     cam_centre_x, cam_centre_y = cam_centre
 
+    # The first inference initialises the model and takes far longer than the rest - done
+    # here, so it does not distort the first frame and the run statistics
+    t_warmup = time.monotonic()
+    model(np.zeros((camera.resH, camera.resW, 3), dtype=np.uint8), verbose=False)
+    warmup_ms = round(1000 * (time.monotonic() - t_warmup), 1)
+    log.info(f'Model warm-up inference: {warmup_ms} ms')
+
     drone_control = None
     if not args.nocontrols:
         drone_control = Control(osd=not args.noosd)
@@ -110,6 +117,8 @@ def main():
             drone_control.disconnect()
             sys.exit(1)
         log.info('RC stream active - MSP OVERRIDE can now be enabled.')
+    # Without the FC the offsets are still computed with the same formulas, so they can be logged
+    controller = drone_control if drone_control is not None else Control(osd=False, connect=False)
 
     research_log = None
     run_stats = RunStats()
@@ -117,9 +126,10 @@ def main():
         research_log = ResearchLog(args.model)
         # Written once streaming, so the throttle state at the start is known
         research_log.write('run', label=args.label, start_time=research_log.start_time,
-                           model=args.model, source=args.source, thresh=args.thresh,
-                           resolution=f'{camera.resW}x{camera.resH}',
-                           control=drone_control.research_config() if drone_control is not None else None)
+                           model=args.model, source=args.source, source_type=camera.source_type,
+                           video_fps=camera.video_fps, video_frames=camera.video_frames,
+                           thresh=args.thresh, resolution=f'{camera.resW}x{camera.resH}', warmup_ms=warmup_ms,
+                           control=controller.research_config())
         if drone_control is not None:
             drone_control.research_log = research_log
 
@@ -140,6 +150,9 @@ def main():
 
             try:
                 frame = camera.get_frame()
+            except EndOfVideo:
+                log.info(f'End of video after {frame_index} frames')
+                break
             except Exception as e:
                 log.exception(f'Error getting frame from source: {e}')
                 break
@@ -173,16 +186,17 @@ def main():
                 error_x = (cx - cam_centre_x) / cam_centre_x
                 error_y = (cam_centre_y - cy) / cam_centre_y
                 area = box_area / (camera.resW * camera.resH)  # Simple distance estimate (smaller box = further away)
-                if drone_control is not None:
-                    yaw, pitch, throttle = drone_control.run(error_x, error_y, area, frame_index, t_capture)
-                    record.update(yaw=yaw, pitch=pitch, throttle=throttle)
+                yaw, pitch, throttle = controller.run(error_x, error_y, area, frame_index, t_capture)
                 record.update(bbox=[int(cx), int(cy), int(xmax - xmin), int(ymax - ymin)],
+                              yaw=yaw, pitch=pitch, throttle=throttle,
                               e_x=round(error_x, 4), e_y=round(error_y, 4), area=round(area, 5))
 
                 distance_from_centre = math.dist((cx, cy), cam_centre)
                 cv2.putText(frame, f'Distance from centre:{distance_from_centre:.0f}', (10, 20), FONT, .7, YELLOW, 2)
 
             if research_log is not None:
+                if camera.video_time is not None:
+                    record['t_video'] = round(camera.video_time, 4)
                 research_log.write('frame', t_capture=research_log.rel(t_capture),
                                    t_received=research_log.rel(t_received),
                                    t_inf_start=research_log.rel(t_inference_start),

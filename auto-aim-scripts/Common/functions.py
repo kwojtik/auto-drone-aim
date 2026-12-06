@@ -35,8 +35,8 @@ def parse_args():
     parser = argparse.ArgumentParser()
     parser.add_argument('--model', help='Path to YOLO model file (example: "runs/detect/train/weights/best.pt")',
                         required=True)
-    parser.add_argument('--source', help='Image source, can be image file ("test.jpg"), \
-                        image folder ("test_dir"), video file ("testvid.mp4"), or index of USB camera ("usb0")', 
+    parser.add_argument('--source', help='Image source: Pi camera ("picamera0"), USB camera ("usb0"), webcam ("webcam0") \
+                        or video file ("testvid.mp4" - every frame is processed, the run ends with the video)',
                         required=True)
     parser.add_argument('--thresh', help='Minimum confidence threshold for detected objects to be drawn and tracked (example: "0.4")',
                         type=float, default=0.8)
@@ -52,7 +52,7 @@ def parse_args():
     parser.add_argument('--noosd', help='Do not show the detection status ("Obj detected" / "Obj not detected") on the Betaflight OSD.',
                         action='store_true')
     parser.add_argument('--researchlog', help='Append research records (run header, every frame, every MSP frame, summary) '
-                        'to research_logs/<model name>.jsonl.',
+                        'to /home/drone/auto-drone-aim-main/logs/<model name>.jsonl.',
                         action='store_true')
     parser.add_argument('--label', help='Test label stored in the research log run header (example: "hover-test-1").',
                         default='')
